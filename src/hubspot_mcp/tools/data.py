@@ -10,7 +10,11 @@ from hubspot_mcp.tools import tool
 
 @tool(
     name="hubspot_import_data",
-    description="Import data into HubSpot via the CRM imports API.",
+    description=(
+        "Send a JSON import request to /crm/v3/imports with import_name, object_type, "
+        "and import_file as a CSV fileName reference. Sends JSON metadata only; does "
+        "not read local files or upload CSV file contents."
+    ),
 )
 async def hubspot_import_data(
     import_name: str,

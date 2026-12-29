@@ -348,6 +348,20 @@ async def handle_tool(client, cache, portal_config: PortalConfig, params: dict[s
         result = await invoke_tool(tool_name, portal_id, client=client, **_tool_kwargs(tool_input))
         return _ok({"tool": tool_name, "result": result})
 
+    if tool_name == "hubspot_raw_api":
+        from hubspot_mcp.tools.raw_api import validate_raw_api_read_bounds
+
+        raw_offset = tool_input.get("offset", 0)
+        try:
+            validate_raw_api_read_bounds(
+                str(tool_input.get("method", "")),
+                fields=tool_input.get("fields"),
+                max_results=tool_input.get("max_results"),
+                offset=0 if raw_offset is None else raw_offset,
+            )
+        except (ValueError, TypeError) as exc:
+            raise HandlerError("validation", str(exc)) from exc
+
     risk = _tool_risk_level(required_scopes, tool_name, tool_input)
     intent = TaskIntent(
         intent_type=_tool_intent_type(tool_name, tool_input),

@@ -1,44 +1,112 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from hubspot_mcp.blueprints.workflows import get_blueprint, list_blueprints, reload_blueprints
 from hubspot_mcp.blueprints.workflows.converter import blueprint_to_v4_payload
 from hubspot_mcp.client import HubSpotClient
 from hubspot_mcp.errors import HubSpotError, RateLimitError, ScopeError
+from hubspot_mcp.response_bounds import (
+    bound_response,
+    project_mapping,
+    slice_meta,
+    validate_fields,
+    validate_paging,
+)
 from hubspot_mcp.tools import tool
 
 
-@tool(name="hubspot_get_workflow", description="Retrieve a HubSpot workflow by ID.")
+@tool(
+    name="hubspot_get_workflow",
+    description=(
+        "Retrieve a HubSpot workflow by ID. Pass optional fields or "
+        "actions_limit/actions_offset to bound large workflow responses while "
+        "preserving continuation over actions."
+    ),
+)
 async def hubspot_get_workflow(
     workflow_id: str,
     client: HubSpotClient,
     portal_id: str,
+    fields: list[str] | None = None,
+    actions_limit: int | None = None,
+    actions_offset: int = 0,
 ) -> dict[str, Any]:
+    cleaned_fields = validate_fields(fields)
+    validate_paging(
+        actions_limit,
+        actions_offset,
+        limit_name="actions_limit",
+        offset_name="actions_offset",
+    )
     try:
         resp = await client.get(
             f"/automation/v4/flows/{quote(workflow_id, safe='')}",
             portal_id=portal_id,
             expected_scopes=["automation"],
         )
-        return resp.body
+        body = resp.body
+        slicing_actions = actions_limit is not None or actions_offset > 0
+        if cleaned_fields is None and not slicing_actions:
+            return body
+        if not isinstance(body, dict):
+            return body
+
+        out = dict(body)
+        actions_paging: dict[str, Any] | None = None
+        if slicing_actions and isinstance(out.get("actions"), list):
+            actions = out["actions"]
+            sliced = (
+                actions[actions_offset : actions_offset + actions_limit]
+                if actions_limit is not None
+                else actions[actions_offset:]
+            )
+            out["actions"] = sliced
+            actions_paging = slice_meta(len(actions), actions_offset, len(sliced), total_key="total")
+            out["actions_paging"] = actions_paging
+
+        if cleaned_fields is not None:
+            out = project_mapping(out, cleaned_fields)
+            if actions_paging is not None:
+                out["actions_paging"] = actions_paging
+        return out
     except (HubSpotError, RateLimitError, ScopeError) as exc:
         return {"error": str(exc), "tool": "hubspot_get_workflow"}
 
 
-@tool(name="hubspot_list_workflows", description="List all HubSpot workflows.")
+@tool(
+    name="hubspot_list_workflows",
+    description=(
+        "List one page of HubSpot workflows from /automation/v4/flows. Returns a "
+        "single upstream page (results and paging.next.after when more pages exist). "
+        "Pass limit and after to continue across pages, and optional fields to project each workflow."
+    ),
+)
 async def hubspot_list_workflows(
     client: HubSpotClient,
     portal_id: str,
+    limit: int | None = None,
+    after: str | None = None,
+    fields: list[str] | None = None,
 ) -> dict[str, Any]:
+    cleaned_fields = validate_fields(fields)
+    validate_paging(limit, 0)
+    params: dict[str, Any] = {}
+    if limit is not None:
+        params["limit"] = limit
+    if after:
+        params["after"] = after
+    path = "/automation/v4/flows"
+    if params:
+        path += "?" + urlencode(params)
     try:
         resp = await client.get(
-            "/automation/v4/flows",
+            path,
             portal_id=portal_id,
             expected_scopes=["automation"],
         )
-        return resp.body
+        return bound_response(resp.body, fields=cleaned_fields)
     except (HubSpotError, RateLimitError, ScopeError) as exc:
         return {"error": str(exc), "tool": "hubspot_list_workflows"}
 

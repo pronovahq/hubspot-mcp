@@ -789,7 +789,14 @@ async def test_the_tool_is_registered_with_a_documented_schema(lifespan):
 
     tools = {t.name: t for t in await server.intent.list_tools()}
     tool = tools["pronova_forecast_period"]
-    assert set(tool.input_schema["properties"]) == {"period", "owner", "response_format"}
+    assert set(tool.input_schema["properties"]) == {
+        "period",
+        "owner",
+        "response_format",
+        "sections",
+        "deal_limit",
+        "deal_offset",
+    }
     assert tool.input_schema["required"] == ["period"]
     assert all(p.get("description") for p in tool.input_schema["properties"].values())
     assert len(tool.description) < 600 and "Returns" in tool.description
