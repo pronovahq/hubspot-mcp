@@ -862,7 +862,7 @@ async def hubspot_undo_write(ctx: Context, action_id: str) -> Any:
 
 
 async def hubspot_status(ctx: Context, window_hours: int = 24) -> Any:
-    """Portal status: entitlements plus request/error/cost aggregates from the trace log."""
+    """Portal status: cached entitlements plus request/error/routing-cost aggregates from the local trace log (not live model-session cost)."""
     lf = await _safety_ctx(ctx)
     from hubspot_mcp.trace import compute_status_aggregates
 
@@ -1108,10 +1108,17 @@ def _register_all_tools() -> None:
     concatenated runs, which is stable but not sorted. Registry order otherwise
     follows pkgutil module-walk order, which is incidental.
     """
+    from hubspot_mcp.tool_annotations import annotations_for
+
     for name, fn, description in sorted(
         _domain_tool_registrations() + _safety_tool_registrations(), key=lambda r: r[0]
     ):
-        mcp.add_tool(fn, name=name, description=description)
+        mcp.add_tool(
+            fn,
+            name=name,
+            description=description,
+            annotations=annotations_for("full", name),
+        )
 
 
 _register_all_tools()

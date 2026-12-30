@@ -1,24 +1,44 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from hubspot_mcp.client import HubSpotClient
 from hubspot_mcp.errors import HubSpotError, RateLimitError, ScopeError
+from hubspot_mcp.response_bounds import validate_fields, validate_paging
 from hubspot_mcp.tools import tool
 
 
 @tool(
     name="hubspot_list_payments",
-    description="List all HubSpot payments.",
+    description=(
+        "List one page of HubSpot payments from /crm/v3/objects/payments. "
+        "Returns a single upstream page (results and paging.next.after when more pages exist). "
+        "Pass limit and after to continue across pages, and optional properties to select returned fields."
+    ),
 )
 async def hubspot_list_payments(
     client: HubSpotClient,
     portal_id: str,
+    limit: int | None = None,
+    after: str | None = None,
+    properties: list[str] | None = None,
 ) -> dict[str, Any]:
+    cleaned_props = validate_fields(properties, param_name="properties")
+    validate_paging(limit, 0)
+    params: dict[str, Any] = {}
+    if limit is not None:
+        params["limit"] = limit
+    if after:
+        params["after"] = after
+    if cleaned_props is not None:
+        params["properties"] = ",".join(cleaned_props)
+    path = "/crm/v3/objects/payments"
+    if params:
+        path += "?" + urlencode(params)
     try:
         resp = await client.get(
-            "/crm/v3/objects/payments",
+            path,
             portal_id=portal_id,
             expected_scopes=["crm.objects.payments.read"],
         )

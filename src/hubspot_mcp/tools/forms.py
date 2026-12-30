@@ -1,25 +1,46 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from hubspot_mcp.client import HubSpotClient
 from hubspot_mcp.errors import HubSpotError, RateLimitError, ScopeError
+from hubspot_mcp.response_bounds import bound_response, validate_fields, validate_paging
 from hubspot_mcp.tools import tool
 
 
-@tool(name="hubspot_list_forms", description="List all HubSpot marketing forms.")
+@tool(
+    name="hubspot_list_forms",
+    description=(
+        "List one page of HubSpot marketing forms from /marketing/v3/forms. "
+        "Returns a single upstream page (results and paging.next.after when more pages exist). "
+        "Pass limit and after to continue across pages, and optional fields to project each form."
+    ),
+)
 async def hubspot_list_forms(
     client: HubSpotClient,
     portal_id: str,
+    limit: int | None = None,
+    after: str | None = None,
+    fields: list[str] | None = None,
 ) -> dict[str, Any]:
+    cleaned_fields = validate_fields(fields)
+    validate_paging(limit, 0)
+    params: dict[str, Any] = {}
+    if limit is not None:
+        params["limit"] = limit
+    if after:
+        params["after"] = after
+    path = "/marketing/v3/forms"
+    if params:
+        path += "?" + urlencode(params)
     try:
         resp = await client.get(
-            "/marketing/v3/forms",
+            path,
             portal_id=portal_id,
             expected_scopes=["forms"],
         )
-        return resp.body
+        return bound_response(resp.body, fields=cleaned_fields)
     except (HubSpotError, RateLimitError, ScopeError) as exc:
         return {"error": str(exc), "tool": "hubspot_list_forms"}
 

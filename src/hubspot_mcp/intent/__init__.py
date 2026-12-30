@@ -77,10 +77,24 @@ def grouped_tool_registrations() -> list[tuple[str, object, str]]:
 
 
 def register_intent_tools(server: MCPServer) -> None:
+    from hubspot_mcp.tool_annotations import annotations_for
+
     for name, fn, description in intent_tool_registrations():
-        server.add_tool(cast(Callable[..., Any], fn), name=name, description=description)
+        server.add_tool(
+            cast(Callable[..., Any], fn),
+            name=name,
+            description=description,
+            annotations=annotations_for("intent", name),
+        )
 
 
 def register_grouped_tools(server: MCPServer) -> None:
+    from hubspot_mcp.tool_annotations import annotations_for
+
     for name, fn, description in grouped_tool_registrations():
-        server.add_tool(cast(Callable[..., Any], fn), name=name, description=description)
+        server.add_tool(
+            cast(Callable[..., Any], fn),
+            name=name,
+            description=description,
+            annotations=annotations_for("grouped", name),
+        )

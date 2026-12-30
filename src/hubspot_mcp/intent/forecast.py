@@ -33,7 +33,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
@@ -43,6 +43,7 @@ from hubspot_mcp.intent import common
 from hubspot_mcp.intent import rules as rules_mod
 from hubspot_mcp.intent.common import PipelineIndex, Stage
 from hubspot_mcp.intent.rules import SalesRules
+from hubspot_mcp.response_bounds import slice_meta
 
 # Codes that take a Commit deal out of supported commit. SANDBAG is an accuracy
 # finding about the category, not about the deal closing, so it is not here.
@@ -52,9 +53,33 @@ CODE_ORDER = ("OVERDUE", "SILENT", "NO_NEXT", "STALLED", "INFLATED", "SANDBAG")
 CONCISE_CAP = 10
 MOVERS_CONCISE = 5
 MOVERS_DETAILED = 10
+MAX_DEAL_LIMIT = 200
 _CENT = Decimal("0.01")
 _ZERO = Decimal(0)
 _FIGURES = ("closed_won", "commit", "best_case", "pipeline", "weighted", "supported_commit")
+
+ForecastSection = Literal[
+    "unsupported_commit",
+    "inflated",
+    "sandbag",
+    "slipped",
+    "movers",
+    "closed_won_deals",
+    "open_in_period",
+    "excluded",
+]
+_VALID_SECTIONS = frozenset(
+    {
+        "unsupported_commit",
+        "inflated",
+        "sandbag",
+        "slipped",
+        "movers",
+        "closed_won_deals",
+        "open_in_period",
+        "excluded",
+    }
+)
 
 
 # --- periods -----------------------------------------------------------------
@@ -250,6 +275,7 @@ class Forecast:
     warnings: list[str]
     unavailable: str | None = None  # why no figures were made; set only when nothing can be summed
     currencies: list[str] = field(default_factory=list)
+    base_warnings: list[str] | None = None  # warnings before per-excluded-deal lines
 
     def movers(self, limit: int) -> list[Row]:
         """The open in-period deals whose loss or slip would move the number most: largest home amount first.
@@ -454,6 +480,7 @@ def compute_forecast(
         }
         for cur, n in sorted(converted.items())
     ]
+    base_warnings = list(warnings)
     for item in excluded:
         warnings.append(
             f"Deal {item['id']} ({item['currency'] or 'no currency'}) has no home-currency amount from HubSpot; "
@@ -506,6 +533,7 @@ def compute_forecast(
         slipped=slipped,
         outside=outside,
         warnings=warnings,
+        base_warnings=base_warnings,
     )
 
 
@@ -522,8 +550,63 @@ def _lines(rows: list[Row], dctx: common.DealContext, response_format: str, cap:
     return out
 
 
+def _slice_list(items: list[Any], *, limit: int | None, offset: int) -> tuple[list[Any], dict[str, Any]]:
+    sliced = items[offset : offset + limit] if limit is not None else items[offset:]
+    meta = slice_meta(len(items), offset, len(sliced), total_key="total")
+    return sliced, meta
+
+
+def _paged_slice(
+    rows: list[Row],
+    dctx: common.DealContext,
+    response_format: str,
+    *,
+    limit: int | None,
+    offset: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    sliced, meta = _slice_list(rows, limit=limit, offset=offset)
+    deals = [common.deal_line(r.record, dctx, reasons=r.codes, response_format=response_format) for r in sliced]
+    return deals, meta
+
+
+def _excluded_summary_warning(excluded: list[dict[str, Any]]) -> str:
+    count = len(excluded)
+    currencies = sorted({item["currency"] or "no currency" for item in excluded})
+    noun = "deal" if count == 1 else "deals"
+    verb = "has" if count == 1 else "have"
+    pronoun = "it is" if count == 1 else "they are"
+    return (
+        f"{count} {noun} ({', '.join(currencies)}) {verb} no home-currency amount from HubSpot; "
+        f"{pronoun} left out of the totals and no exchange rate is assumed. "
+        "Inspect excluded and deal_paging.excluded with deal_limit/deal_offset to page through them."
+    )
+
+
+def _paged_section(
+    rows: list[Row],
+    dctx: common.DealContext,
+    response_format: str,
+    *,
+    limit: int | None,
+    offset: int,
+) -> dict[str, Any]:
+    deals, meta = _paged_slice(rows, dctx, response_format, limit=limit, offset=offset)
+    out: dict[str, Any] = {"deals": deals, **meta}
+    if len(deals) < len(rows):
+        out["omitted"] = len(rows) - len(deals)
+    return out
+
+
 def render_forecast(
-    fc: Forecast, dctx: common.DealContext, *, owner: str | None, response_format: str, truncated: bool
+    fc: Forecast,
+    dctx: common.DealContext,
+    *,
+    owner: str | None,
+    response_format: str,
+    truncated: bool,
+    sections: list[str] | None = None,
+    deal_limit: int | None = None,
+    deal_offset: int = 0,
 ) -> dict[str, Any]:
     if fc.unavailable:
         return {
@@ -538,9 +621,31 @@ def render_forecast(
             "currencies": fc.currencies,
             "warnings": list(fc.warnings),
         }
+    if sections is not None:
+        unknown = sorted(set(sections) - _VALID_SECTIONS)
+        if unknown:
+            raise ValueError(
+                f"Unknown forecast section(s): {', '.join(unknown)}. "
+                f"Valid sections: {', '.join(sorted(_VALID_SECTIONS))}."
+            )
+        wanted = set(sections)
+    else:
+        wanted = {"unsupported_commit", "inflated", "sandbag", "slipped", "movers"}
+        if response_format == "detailed":
+            wanted |= {"closed_won_deals", "open_in_period"}
+
+    if deal_limit is not None and (deal_limit < 1 or deal_limit > MAX_DEAL_LIMIT):
+        raise ValueError(f"deal_limit must be between 1 and {MAX_DEAL_LIMIT}.")
+    if deal_offset < 0:
+        raise ValueError("deal_offset must be >= 0.")
+
+    explicit_paging = deal_limit is not None or deal_offset > 0
     cap = CONCISE_CAP if response_format == "concise" else None
-    movers = fc.movers(MOVERS_CONCISE if response_format == "concise" else MOVERS_DETAILED)
     unsupported = [r for r in fc.open if r.category == "COMMIT" and not r.supported]
+    inflated = [r for r in fc.open if "INFLATED" in r.code_names]
+    sandbag = [r for r in fc.open if "SANDBAG" in r.code_names]
+    deal_paging: dict[str, dict[str, Any]] = {}
+
     result: dict[str, Any] = {
         **rules_mod.rules_stamp(dctx.rules),
         "as_of": fc.as_of.isoformat(),
@@ -555,23 +660,85 @@ def render_forecast(
         "by_currency": fc.by_currency,
         "counts": fc.counts,
         "findings": {k: v for k, v in fc.findings.items() if v},
-        "unsupported_commit": _lines(unsupported, dctx, response_format, cap),
-        "inflated": _lines([r for r in fc.open if "INFLATED" in r.code_names], dctx, response_format, cap),
-        "sandbag": _lines([r for r in fc.open if "SANDBAG" in r.code_names], dctx, response_format, cap),
-        "slipped": {"count": len(fc.slipped), **_lines(fc.slipped, dctx, response_format, cap)},
-        "out_of_period": fc.outside,
-        "movers": _lines(movers, dctx, response_format, None)["deals"],
-        "currency_notes": fc.currency_notes,
-        "excluded": fc.excluded,
-        "warnings": list(fc.warnings),
     }
+
+    if "unsupported_commit" in wanted:
+        result["unsupported_commit"] = (
+            _paged_section(unsupported, dctx, response_format, limit=deal_limit, offset=deal_offset)
+            if explicit_paging
+            else _lines(unsupported, dctx, response_format, cap)
+        )
+    if "inflated" in wanted:
+        result["inflated"] = (
+            _paged_section(inflated, dctx, response_format, limit=deal_limit, offset=deal_offset)
+            if explicit_paging
+            else _lines(inflated, dctx, response_format, cap)
+        )
+    if "sandbag" in wanted:
+        result["sandbag"] = (
+            _paged_section(sandbag, dctx, response_format, limit=deal_limit, offset=deal_offset)
+            if explicit_paging
+            else _lines(sandbag, dctx, response_format, cap)
+        )
+    if "slipped" in wanted:
+        slipped_section = (
+            _paged_section(fc.slipped, dctx, response_format, limit=deal_limit, offset=deal_offset)
+            if explicit_paging
+            else _lines(fc.slipped, dctx, response_format, cap)
+        )
+        result["slipped"] = {"count": len(fc.slipped), **slipped_section}
+
+    result["out_of_period"] = fc.outside
+
+    if "movers" in wanted:
+        if explicit_paging:
+            all_movers = fc.movers(len(fc.open))
+            deals, meta = _paged_slice(all_movers, dctx, response_format, limit=deal_limit, offset=deal_offset)
+            result["movers"] = deals
+            deal_paging["movers"] = meta
+        else:
+            movers = fc.movers(MOVERS_CONCISE if response_format == "concise" else MOVERS_DETAILED)
+            result["movers"] = _lines(movers, dctx, response_format, None)["deals"]
+
+    result["currency_notes"] = fc.currency_notes
+    if explicit_paging:
+        excluded_slice, excluded_meta = _slice_list(fc.excluded, limit=deal_limit, offset=deal_offset)
+        result["excluded"] = excluded_slice
+        deal_paging["excluded"] = excluded_meta
+        warnings = (
+            list(fc.base_warnings)
+            if fc.base_warnings is not None
+            else [w for w in fc.warnings if "has no home-currency amount from HubSpot" not in w]
+        )
+        if fc.excluded:
+            warnings.append(_excluded_summary_warning(fc.excluded))
+        result["warnings"] = warnings
+    else:
+        result["excluded"] = fc.excluded
+        result["warnings"] = list(fc.warnings)
     if truncated:
         result["warnings"].append(
             "HubSpot Search returned its 10,000-result cap, so deals are missing and the figures are incomplete."
         )
-    if response_format == "detailed":
-        result["closed_won_deals"] = _lines(fc.won, dctx, response_format, None)["deals"]
-        result["open_in_period"] = _lines(fc.open, dctx, response_format, None)["deals"]
+
+    if "closed_won_deals" in wanted:
+        if explicit_paging:
+            deals, meta = _paged_slice(fc.won, dctx, response_format, limit=deal_limit, offset=deal_offset)
+            result["closed_won_deals"] = deals
+            deal_paging["closed_won_deals"] = meta
+        else:
+            result["closed_won_deals"] = _lines(fc.won, dctx, response_format, None)["deals"]
+
+    if "open_in_period" in wanted:
+        if explicit_paging:
+            deals, meta = _paged_slice(fc.open, dctx, response_format, limit=deal_limit, offset=deal_offset)
+            result["open_in_period"] = deals
+            deal_paging["open_in_period"] = meta
+        else:
+            result["open_in_period"] = _lines(fc.open, dctx, response_format, None)["deals"]
+
+    if deal_paging:
+        result["deal_paging"] = deal_paging
     return result
 
 
@@ -586,11 +753,43 @@ async def pronova_forecast_period(
         Field(description="Owner's email, name or id; 'me' or omitted means the default owner in the sales rules, none set means all owners."),
     ] = None,
     response_format: common.ResponseFormatParam = "concise",
+    sections: Annotated[
+        list[ForecastSection] | None,
+        Field(
+            description=(
+                "Optional deal-list sections to include with the summary figures: unsupported_commit, "
+                "inflated, sandbag, slipped, movers, closed_won_deals, open_in_period, excluded. Omit "
+                "for the default sections of response_format."
+            )
+        ),
+    ] = None,
+    deal_limit: Annotated[
+        int | None,
+        Field(
+            ge=1,
+            le=MAX_DEAL_LIMIT,
+            description=(
+                "Optional maximum deals per returned deal list (including excluded deals) for bounded "
+                "paging (1 to 200). Omit for the default cap."
+            ),
+        ),
+    ] = None,
+    deal_offset: Annotated[
+        int,
+        Field(
+            ge=0,
+            description="0-based start offset into returned deal lists when paging with deal_limit. Default 0.",
+        ),
+    ] = 0,
 ) -> dict[str, Any]:
     lf = await common.session(ctx)
     try:
         rules = rules_mod.load_rules(lf["portal_id"])
         start, end = period_bounds(period, rules.fiscal_year_start_month)
+        if sections is not None:
+            unknown = sorted(set(sections) - _VALID_SECTIONS)
+            if unknown:
+                raise ValueError(f"Unknown forecast section(s): {', '.join(unknown)}.")
     except ValueError as exc:  # RulesError is a ValueError
         raise ToolError(str(exc)) from exc
     owner_id = await common.resolve_owner(lf, rules, owner)
@@ -608,6 +807,9 @@ async def pronova_forecast_period(
         owner=dctx.owners.display(owner_id),
         response_format=response_format,
         truncated=open_deals.truncated or won_deals.truncated,
+        sections=list(sections) if sections is not None else None,
+        deal_limit=deal_limit,
+        deal_offset=deal_offset,
     )
 
 
@@ -619,8 +821,8 @@ TOOLS: list[tuple[str, object, str]] = common.guard_tools(
             "Compute the revenue forecast for a quarter, month or day for one owner, using the sales rules. "
             "Use it for 'what will I close', 'are we on track' or 'what is at risk'. Returns closed won, "
             "commit, best case, pipeline, weighted and supported commit in the home currency, each currency's "
-            "own totals, deals flagged INFLATED or SANDBAG, slipped close dates, deals outside the period, "
-            "and the movers (deals whose loss or slip changes the number most).",
+            "own totals, flagged deals, slipped and out-of-period deals, and movers. Pass sections, "
+            "deal_limit and deal_offset to bound and page large deal lists.",
         ),
     ]
 )

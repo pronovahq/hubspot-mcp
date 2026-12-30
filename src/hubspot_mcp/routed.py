@@ -343,12 +343,29 @@ async def load_charter(ctx: Context, name: str) -> str:
 
 def register_routed_tools(routed: MCPServer) -> None:
     from hubspot_mcp.server import _answering_when_not_connected
+    from hubspot_mcp.tool_annotations import annotations_for
 
     routed.add_tool(
         _answering_when_not_connected(find_capabilities),
         name="find_capabilities",
         description=FIND_DESCRIPTION,
+        annotations=annotations_for("routed", "find_capabilities"),
     )
-    routed.add_tool(call_hubspot, name="call_hubspot", description=CALL_DESCRIPTION)
-    routed.add_tool(load_charter, name="load_charter", description=LOAD_DESCRIPTION)
-    routed.add_tool(load_skill, name="load_skill", description=LOAD_SKILL_DESCRIPTION)
+    routed.add_tool(
+        call_hubspot,
+        name="call_hubspot",
+        description=CALL_DESCRIPTION,
+        annotations=annotations_for("routed", "call_hubspot"),
+    )
+    routed.add_tool(
+        load_charter,
+        name="load_charter",
+        description=LOAD_DESCRIPTION,
+        annotations=annotations_for("routed", "load_charter"),
+    )
+    routed.add_tool(
+        load_skill,
+        name="load_skill",
+        description=LOAD_SKILL_DESCRIPTION,
+        annotations=annotations_for("routed", "load_skill"),
+    )
