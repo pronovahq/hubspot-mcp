@@ -1,5 +1,7 @@
 # hubspot-mcp
 
+> **Sunset notice (2026-12-30):** This repository is sunsetted and no longer actively maintained. Active development has moved to **Pronova Sales for HubSpot** ([mcp.pronovahq.com/docs](https://mcp.pronovahq.com/docs)) for hosted sales workflows with out-of-band human write approvals, and general HubSpot CRM CRUD is covered by HubSpot's official remote MCP server ([developers.hubspot.com/mcp](https://developers.hubspot.com/mcp)). Note that several legacy HubSpot v4/v3 endpoints in this repo face HubSpot's March/September 2027 end-of-support deadlines and will not be migrated here.
+
 A standalone [Model Context Protocol](https://modelcontextprotocol.io) server
 for HubSpot CRM, distributable as a **Claude Code plugin**.
 
